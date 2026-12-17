@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { connect } from "node:net"
 import { arg, Container, compile, DefeatClient, defineFunction, run } from "@bydefeat/defeatscript"
 import { defeatLinked, type LinkedOptions, type MetadataRecord, MetadataType } from "@/index"
 
@@ -40,7 +41,9 @@ const fakeDiscord = () => {
     revoked: new Set<string>(),
     expiresIn: 604800,
     rateLimit: 0,
+    retryAfter: 0.01,
     refreshDelay: 0,
+    codes: new Set<string>(),
     n: 0,
   }
   const issue = (user: string) => {
@@ -72,7 +75,9 @@ const fakeDiscord = () => {
       const f = body as Record<string, string>
       if (f.client_secret !== "secret") return Response.json({ error: "invalid_client" }, { status: 401 })
       if (f.grant_type === "authorization_code") {
-        if (!f.code?.startsWith("code-")) return Response.json({ error: "invalid_grant" }, { status: 400 })
+        if (!f.code?.startsWith("code-") || fake.codes.has(f.code))
+          return Response.json({ error: "invalid_grant" }, { status: 400 })
+        fake.codes.add(f.code)
         return Response.json(issue(f.code.slice(5)))
       }
       await Bun.sleep(fake.refreshDelay)
@@ -88,7 +93,7 @@ const fakeDiscord = () => {
     if (path === "/users/@me/applications/1/role-connection") {
       if (fake.rateLimit > 0) {
         fake.rateLimit--
-        return Response.json({ message: "slow down", retry_after: 0.01 }, { status: 429 })
+        return Response.json({ message: "slow down", retry_after: fake.retryAfter }, { status: 429 })
       }
       if (method === "PUT") fake.connections.set(user, body)
       return Response.json(fake.connections.get(user) ?? {})
@@ -259,13 +264,28 @@ describe("OAuth flow", () => {
     expect((await t.callback(`code=code-1&state=${state}`, cookie)).status).toBe(400)
     const second = await t.start()
     expect((await t.callback(`error=access_denied&state=${second.state}`, second.cookie)).status).toBe(400)
-    expect(t.fake.calls.filter((c) => c.path === "/oauth2/token")).toHaveLength(1)
+    expect(t.fake.calls.filter((c) => c.path === "/oauth2/token")).toHaveLength(2)
   })
 
-  test("a state from the store of another process is not enough without the cookie signature", async () => {
+  test("/linked-role writes nothing to the store, and another process can take the callback", async () => {
     const t = await setup()
-    await t.client.baseStore.set("linked:state:abc", 1, 60_000)
-    expect((await t.callback("code=code-1&state=abc", "defeat_linked=abc.AAAA")).status).toBe(400)
+    const other = await setup()
+    for (let i = 0; i < 20; i++) await t.start()
+    const { state, cookie } = await t.start()
+    expect(await t.client.baseStore.list("linked:")).toEqual([])
+    expect((await other.callback(`code=code-3&state=${state}`, cookie)).status).toBe(200)
+    expect(await other.client.baseStore.get("linked:user:3")).toBeDefined()
+  })
+
+  test("an expired state cookie is refused", async () => {
+    const t = await setup()
+    const { state, cookie } = await t.start()
+    const now = Date.now
+    Date.now = () => now() + 601_000
+    cleanups.push(() => {
+      Date.now = now
+    })
+    expect((await t.callback(`code=code-1&state=${state}`, cookie)).status).toBe(400)
   })
 
   test("done redirects after linking, Discord failures give 502", async () => {
@@ -330,6 +350,31 @@ describe("tokens", () => {
     await expect(t.exec('$setRoleConnection[42;{"level":4}]')).rejects.toThrow(/429/)
   })
 
+  test("429 with a long retry_after fails at once", async () => {
+    const t = await setup()
+    await t.link("42")
+    t.fake.rateLimit = 1
+    t.fake.retryAfter = 3600
+    const started = Date.now()
+    await expect(t.exec('$setRoleConnection[42;{"level":3}]')).rejects.toThrow(/429/)
+    expect(Date.now() - started).toBeLessThan(1000)
+  })
+
+  test("$unlinkUser refreshes an expired token so the connection is cleared", async () => {
+    const t = await setup()
+    await t.link("42")
+    await t.exec('$setRoleConnection[42;{"level":5}]')
+    t.fake.access.delete("a1")
+    const now = Date.now
+    Date.now = () => now() + 8 * 86_400_000
+    cleanups.push(() => {
+      Date.now = now
+    })
+    expect(await t.exec("$unlinkUser[42]")).toBe("true")
+    expect(t.fake.connections.get("42")).toEqual({})
+    expect(t.fake.calls.find((c) => c.path === "/oauth2/token/revoke")?.body).toMatchObject({ token: "r2" })
+  })
+
   test("$unlinkUser clears the connection, revokes and forgets the user", async () => {
     const t = await setup()
     await t.link("42")
@@ -371,6 +416,24 @@ describe("metadata", () => {
     await expect(t.exec(`$setRoleConnection[42;{};${"x".repeat(51)}]`)).rejects.toThrow(/over 50/)
     await expect(t.exec(`$setRoleConnection[42;{};Game;${"x".repeat(101)}]`)).rejects.toThrow(/over 100/)
     expect(t.fake.calls.filter((c) => c.path.endsWith("/role-connection"))).toHaveLength(0)
+  })
+
+  test("linking again keeps the last connection for $setLinkedValue", async () => {
+    const t = await setup()
+    await t.link("42")
+    await t.exec('$setRoleConnection[42;{"level":5,"member":true};Game;alice]')
+    t.events.length = 0
+    const { state, cookie } = await t.start()
+    expect((await t.callback(`code=code-42&state=${state}`, cookie)).status).toBe(400)
+    const again = await t.start()
+    t.fake.codes.clear()
+    expect((await t.callback(`code=code-42&state=${again.state}`, again.cookie)).status).toBe(200)
+    await t.exec("$setLinkedValue[42;level;7]")
+    expect(t.fake.connections.get("42")).toEqual({
+      platform_name: "Game",
+      platform_username: "alice",
+      metadata: { level: "7", member: "1" },
+    })
   })
 
   test("$setLinkedValue merges into the last connection", async () => {
@@ -426,6 +489,26 @@ describe("server", () => {
     expect((await real(`http://localhost:${port}/discord/linked-role`, { method: "POST" })).status).toBe(405)
     t.ext.destroy(t.client)
     expect(t.linked.server).toBeUndefined()
+  })
+
+  test("requests Request cannot hold are 400 and not reported", async () => {
+    const t = await setup({ port: 0 })
+    const address = t.linked.server?.address()
+    const port = typeof address === "object" && address ? address.port : 0
+    const raw = (line: string) =>
+      new Promise<string>((resolve, reject) => {
+        const socket = connect(port, "127.0.0.1", () => socket.end(`${line}\r\nHost: x\r\nConnection: close\r\n\r\n`))
+        let out = ""
+        socket.on("data", (d) => {
+          out += d
+        })
+        socket.on("end", () => resolve(out))
+        socket.on("error", reject)
+      })
+    const before = t.errors.length
+    expect(await raw("TRACE /discord/callback HTTP/1.1")).toMatch(/^HTTP\/1.1 40[05]/)
+    expect(await raw("GET // HTTP/1.1")).toStartWith("HTTP/1.1 400")
+    expect(t.errors).toHaveLength(before)
   })
 
   test("$linkedUrl and the memory store warning", async () => {

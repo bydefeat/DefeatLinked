@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+- The `state` now lives only in the signed cookie, with its expiry: `{url}/linked-role` no longer writes to the store, so anonymous requests cannot fill it, and the callback works on any process with the same `clientSecret`. Reusing a callback still fails, since the cookie is cleared and Discord accepts each code once.
+- Linking again keeps the role connection sent last, so `$setLinkedValue` no longer drops the other values and the platform username.
+- `$unlinkUser` refreshes an expired token before clearing the role connection and revoking, so the connection is really cleared.
+- A `429` asking to wait more than 5 seconds fails at once instead of holding the command.
+- `listener` answers `400` to requests a `Request` cannot hold (`TRACE`, `GET //`) instead of a `500` reported to `onError`, and passes on only the cookie header.
+
 ## 1.0.0
 
 First stable release. Needs `@bydefeat/defeatscript` 1.2.1 or later (a peer dependency).

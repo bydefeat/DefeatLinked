@@ -147,7 +147,7 @@ A role connection applies to the user in every server that has the bot, so every
 
 ## Tokens
 
-User tokens are encrypted with AES-256-GCM, with a key derived from the client secret (HKDF), and stored under `linked:user:<id>`. A token that expires within a minute is refreshed before use, once even when several commands need it at the same time. When Discord answers 401 or refuses the refresh, the token is deleted and `userUnlinked` runs, without retrying. A 429 waits `retry_after` and tries once more.
+User tokens are encrypted with AES-256-GCM, with a key derived from the client secret (HKDF), and stored under `linked:user:<id>`. A token that expires within a minute is refreshed before use, once even when several commands need it at the same time. When Discord answers 401 or refuses the refresh, the token is deleted and `userUnlinked` runs, without retrying. A 429 with a `retry_after` of 5 seconds or less waits and tries once more; a longer one fails at once.
 
 ## Development
 

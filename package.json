@@ -1,6 +1,6 @@
 {
   "name": "@bydefeat/defeat.linked",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Discord linked roles for DefeatScript: the OAuth2 flow, encrypted tokens and role connection metadata, with no dependencies.",
   "type": "module",
   "license": "LGPL-3.0-or-later",

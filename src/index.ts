@@ -69,7 +69,6 @@ const SCOPES = "identify role_connections.write"
 const COOKIE = "defeat_linked"
 const STATE_TTL = 600_000
 const USER = "linked:user:"
-const STATE = "linked:state:"
 
 const enc = new TextEncoder()
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -115,21 +114,21 @@ export function validateMetadata(records: unknown, fn = "metadata"): MetadataRec
 
 const convert = (record: MetadataRecord, value: unknown, fn: string): string => {
   const bad = () => new DefeatError(`${fn}: ${JSON.stringify(value)} is not a valid value for ${record.key}`)
-  let out: string
   if (record.type <= 4) {
     const n = typeof value === "string" && value.trim() ? Number(value) : value
     if (typeof n !== "number" || !Number.isSafeInteger(n)) throw bad()
-    out = String(n)
-  } else if (record.type <= 6) {
+    return String(n)
+  }
+  if (record.type <= 6) {
     const ms =
       typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN
     const date = new Date(Number.isNaN(ms) && typeof value === "string" ? value : ms)
     if (Number.isNaN(date.getTime())) throw bad()
-    out = date.toISOString()
-  } else if (value === true || value === 1 || value === "1" || value === "true") out = "1"
-  else if (value === false || value === 0 || value === "0" || value === "false") out = "0"
-  else throw bad()
-  return out
+    return date.toISOString()
+  }
+  if (value === true || value === 1 || value === "1" || value === "true") return "1"
+  if (value === false || value === 0 || value === "0" || value === "false") return "0"
+  throw bad()
 }
 
 export class Linked {
@@ -262,13 +261,17 @@ export class Linked {
   }
 
   listener = (req: IncomingMessage, res: ServerResponse): void => {
-    Promise.resolve()
-      .then(() => {
-        const headers = new Headers()
-        for (let i = 0; i < req.rawHeaders.length; i += 2)
-          headers.append(req.rawHeaders[i] as string, req.rawHeaders[i + 1] as string)
-        return this.handle(new Request(new URL(req.url ?? "/", "http://localhost"), { method: req.method, headers }))
+    let request: Request
+    try {
+      request = new Request(new URL(req.url ?? "/", "http://localhost"), {
+        method: req.method,
+        headers: { cookie: req.headers.cookie ?? "" },
       })
+    } catch {
+      res.writeHead(400).end()
+      return
+    }
+    this.handle(request)
       .then(async (r) => {
         const body = new Uint8Array(await r.arrayBuffer())
         res.writeHead(r.status, Object.fromEntries(r.headers))
@@ -289,7 +292,7 @@ export class Linked {
   private async start(): Promise<Response> {
     if (!this.client) return text(503, "Not ready, try again in a moment")
     const state = toB64(crypto.getRandomValues(new Uint8Array(32)))
-    await this.store.set(STATE + state, 1, STATE_TTL)
+    const signed = `${state}.${Date.now() + STATE_TTL}`
     const to = new URL(AUTHORIZE)
     to.search = new URLSearchParams({
       response_type: "code",
@@ -301,7 +304,7 @@ export class Linked {
     }).toString()
     return new Response(null, {
       status: 302,
-      headers: { Location: to.href, "Set-Cookie": this.cookie(`${state}.${await this.sign(state)}`, 600) },
+      headers: { Location: to.href, "Set-Cookie": this.cookie(`${signed}.${await this.sign(signed)}`, 600) },
     })
   }
 
@@ -318,14 +321,13 @@ export class Linked {
         .map((c) => c.trim())
         .find((c) => c.startsWith(`${COOKIE}=`))
         ?.slice(COOKIE.length + 1) ?? ""
-    const [cookieState = "", sig = ""] = value.split(".")
+    const [cookieState = "", expires = "", sig = ""] = value.split(".")
     const fresh =
       state &&
       code &&
       cookieState === state &&
-      (await this.verify(state, sig)) &&
-      (await this.store.get(STATE + state)) !== undefined &&
-      (await this.store.delete(STATE + state))
+      Number(expires) > Date.now() &&
+      (await this.verify(`${state}.${expires}`, sig))
     if (!fresh) return text(400, "This link has expired or was already used. Start again from Discord.", clear)
     try {
       const token = await this.grant({ grant_type: "authorization_code", code, redirect_uri: this.redirect })
@@ -333,7 +335,7 @@ export class Linked {
       const res = await this.bearer(token.access_token, "GET", "/users/@me")
       if (!res.ok) throw new DefeatError(`DefeatLinked: Discord API ${res.status} reading the user`)
       const user = (await res.json()) as { id: string } & Record<string, Value>
-      await this.save(user.id, token)
+      await this.save(user.id, token, ((await this.store.get(USER + user.id)) as Saved | undefined)?.c)
       this.client.emit("userLinked", { event: { user, user_id: user.id, scopes: token.scope.split(" ") } })
     } catch (e) {
       this.client.report(e)
@@ -445,8 +447,9 @@ export class Linked {
         await this.drop(user)
         throw new DefeatError(`${fn}: user ${user} removed the app's access, they are unlinked now`)
       }
-      if (res.status === 429 && attempt === 0) {
-        await sleep(Math.ceil((json?.retry_after ?? Number(res.headers.get("retry-after") ?? 1)) * 1000))
+      const wait = json?.retry_after ?? Number(res.headers.get("retry-after") ?? 1)
+      if (res.status === 429 && attempt === 0 && wait <= 5) {
+        await sleep(Math.ceil(wait * 1000))
         continue
       }
       if (!res.ok) throw new DefeatError(`${fn}: Discord API ${res.status}: ${json?.message ?? res.statusText}`)
@@ -484,21 +487,23 @@ export class Linked {
   }
 
   async unlink(user: string): Promise<boolean> {
-    const saved = await this.read(user)
-    if (!saved) return false
-    await this.bearer(saved.a, "PUT", `/users/@me/applications/${this.options.clientId}/role-connection`, {})
-      .then(() =>
-        fetch(`${API}/oauth2/token/revoke`, {
+    if (!(await this.read(user))) return false
+    await this.access(user)
+      .then(async (access) => {
+        const saved = await this.read(user)
+        if (!access || !saved) return
+        await this.bearer(access, "PUT", `/users/@me/applications/${this.options.clientId}/role-connection`, {})
+        await fetch(`${API}/oauth2/token/revoke`, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
             client_id: this.options.clientId,
             client_secret: this.options.clientSecret,
-            token: saved.r || saved.a,
+            token: saved.r || access,
           }).toString(),
           signal: AbortSignal.timeout(15_000),
-        }),
-      )
+        })
+      })
       .catch((e) => this.client?.report(e))
     await this.drop(user)
     return true
